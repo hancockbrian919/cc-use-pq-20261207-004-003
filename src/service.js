@@ -64,6 +64,34 @@ export class TelemetryLedger {
     }));
   }
 
+  registerGateway(input) {
+    return this.change('register-gateway', input, ({ registry }, now) => registry.registerGateway(input, now));
+  }
+
+  ingestManifest(manifest) {
+    return this.change('ingest-manifest', manifest, ({ inbox }, now) => inbox.ingestManifest(manifest, now));
+  }
+
+  ingestAggregated(envelope) {
+    return this.change('ingest-aggregated', envelope, ({ inbox }, now) => inbox.ingestAggregated(envelope, now));
+  }
+
+  manifest(id) {
+    return this.query(({ inbox }) => inbox.manifest(id));
+  }
+
+  manifests() {
+    return this.query(({ inbox }) => inbox.manifests());
+  }
+
+  gateways() {
+    return this.query(({ registry }) => registry.listGateways());
+  }
+
+  gateway(id) {
+    return this.query(({ registry }) => registry.gateway(id));
+  }
+
   registerSubscription(input) {
     return this.change('register-subscription', input, ({ subscriptions }, now) => subscriptions.register(input, now));
   }
@@ -136,6 +164,11 @@ export class TelemetryLedger {
   status() {
     return this.query(({ inbox, registry, subscriptions, state }) => ({
       receiving: inbox.status(),
+      gateways: registry.listGateways().map((gateway) => ({
+        id: gateway.id,
+        site: gateway.site,
+        devices: gateway.devices,
+      })),
       sites: registry.listSites().map((site) => ({
         id: site.id,
         active: site.active,

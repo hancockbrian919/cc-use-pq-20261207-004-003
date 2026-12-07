@@ -98,12 +98,24 @@ export class Subscriptions {
     const invalidated = [];
     for (const subscription of Object.values(this.state.subscriptions)) {
       const lease = this.active(subscription);
-      if (lease && lease.items.some((item) => item.site === site)) {
+      if (lease && this.leaseTouchesSite(lease, site)) {
         this.cancelActive(subscription, now, 'SITE_DISABLED');
         invalidated.push(subscription.id);
       }
     }
     return invalidated;
+  }
+
+  leaseTouchesSite(lease, site) {
+    if (lease.items.some((item) => item.site === site)) {
+      return true;
+    }
+    return lease.aggregations.some((aggregation) => {
+      const manifest = this.state.manifests[aggregation.manifestId];
+      return manifest && (manifest.site === site
+        || manifest.entries.some((entry) => this.state.streams[entry.device]
+          && this.state.streams[entry.device].records[entry.sequence].site === site));
+    });
   }
 
   active(subscription) {
@@ -140,19 +152,41 @@ export class Subscriptions {
       return this.materialize(active);
     }
     const sites = this.effectiveSites(subscription);
-    const records = this.inbox.releasedAfter(subscription.cursor, sites, input.maximum);
-    if (!records.length) {
+    const publications = this.inbox.releasedAfter(subscription.cursor, sites, input.maximum);
+    if (!publications.length) {
       return { status: 'empty', id: subscription.id, cursor: subscription.cursor };
     }
-    const items = records.map((record) => ({
-      recordId: record.id,
-      device: record.device,
-      site: record.site,
-      sequence: record.sequence,
-      digest: record.digest,
-      releaseIndex: record.releaseIndex,
-    }));
-    const end = items.at(-1).releaseIndex;
+    const items = publications
+      .filter((publication) => publication.kind === 'record')
+      .map((publication) => ({
+        recordId: publication.recordId,
+        device: publication.device,
+        site: publication.site,
+        sequence: publication.sequence,
+        digest: publication.digest,
+        releaseIndex: publication.releaseIndex,
+      }));
+    const aggregations = publications
+      .filter((publication) => publication.kind === 'manifest')
+      .map((publication) => {
+        const entries = publication.entries.map((entry) => ({
+          recordId: entry.recordId,
+          device: entry.device,
+          sequence: entry.sequence,
+          digest: entry.digest,
+          site: entry.site,
+        }));
+        return {
+          manifestId: publication.manifestId,
+          gateway: publication.gateway,
+          site: publication.site,
+          releaseIndex: publication.releaseIndex,
+          entries,
+          manifest: digest({ manifestId: publication.manifestId, entries }),
+        };
+      });
+    const end = publications.at(-1).releaseIndex;
+    const manifest = digest({ items, aggregations });
     const lease = {
       id: randomUUID(),
       subscription: subscription.id,
@@ -164,7 +198,8 @@ export class Subscriptions {
       status: 'active',
       finishedAt: null,
       items,
-      manifest: digest(items),
+      aggregations,
+      manifest,
     };
     this.state.leases[lease.id] = lease;
     subscription.activeLease = lease.id;
@@ -183,7 +218,54 @@ export class Subscriptions {
         envelope: record.envelope,
       });
     }
-    return { ...clone(lease), payload };
+    const aggregation = [];
+    for (const materialized of lease.aggregations) {
+      const manifest = this.inbox.manifest(materialized.manifestId);
+      requireCondition(manifest.status === 'complete' && manifest.releaseIndex === materialized.releaseIndex,
+        'INTEGRITY_FAILURE', 'lease aggregation no longer matches a complete manifest');
+      requireCondition(materialized.manifest === digest({
+        manifestId: materialized.manifestId,
+        entries: materialized.entries,
+      }), 'INTEGRITY_FAILURE', 'lease aggregation manifest mismatch');
+      const detail = this.detail(manifest);
+      requireCondition(detail.entries.every((entry, index) => entry.recordId === materialized.entries[index].recordId
+        && entry.digest === materialized.entries[index].digest),
+      'INTEGRITY_FAILURE', 'lease aggregation originals changed');
+      aggregation.push(detail);
+    }
+    return { ...clone(lease), payload, aggregation };
+  }
+
+  detail(manifest) {
+    return {
+      manifestId: manifest.id,
+      gateway: manifest.gateway,
+      site: manifest.site,
+      revision: manifest.evidence.revision,
+      keyFingerprint: manifest.evidence.keyFingerprint,
+      status: manifest.status,
+      counts: this.inbox.counts(manifest),
+      receivedAt: manifest.receivedAt,
+      completedAt: manifest.completedAt,
+      publishedAt: manifest.publishedAt,
+      releaseIndex: manifest.releaseIndex,
+      signature: manifest.envelope.signature,
+      manifestBody: clone(manifest.envelope.body),
+      entries: manifest.entries.map((entry) => {
+        const record = this.inbox.record(entry.device, entry.sequence);
+        return {
+          recordId: entry.recordId,
+          device: entry.device,
+          site: record.site,
+          sequence: entry.sequence,
+          digest: entry.digest,
+          status: entry.status,
+          releaseIndex: record.releaseIndex,
+          evidence: clone(entry.evidence),
+          envelope: clone(record.envelope),
+        };
+      }),
+    };
   }
 
   ack(input, now) {
@@ -204,6 +286,15 @@ export class Subscriptions {
     const sites = this.effectiveSites(subscription);
     requireCondition(lease.items.every((item) => sites.includes(item.site)),
       'FORBIDDEN', 'lease contains inaccessible site');
+    for (const aggregation of lease.aggregations) {
+      const publication = {
+        kind: 'manifest',
+        releaseIndex: aggregation.releaseIndex,
+        entries: aggregation.entries,
+      };
+      requireCondition(this.inbox.aggregationVisible(publication, sites),
+        'FORBIDDEN', 'lease aggregation is not fully accessible');
+    }
     const receipt = {
       subscription: subscription.id,
       leaseId: lease.id,
@@ -211,6 +302,15 @@ export class Subscriptions {
       previousCursor: subscription.cursor,
       cursor: lease.through,
       received: lease.items.length,
+      aggregations: lease.aggregations.map((aggregation) => ({
+        manifestId: aggregation.manifestId,
+        gateway: aggregation.gateway,
+        site: aggregation.site,
+        revision: this.inbox.manifest(aggregation.manifestId).evidence.revision,
+        keyFingerprint: this.inbox.manifest(aggregation.manifestId).evidence.keyFingerprint,
+        manifest: aggregation.manifest,
+        entries: aggregation.entries.length,
+      })),
       acknowledgedAt: now,
     };
     subscription.cursor = lease.through;
@@ -250,14 +350,24 @@ export class Subscriptions {
 
   backlog(id) {
     const subscription = this.find(id);
-    const sites = subscription.active ? this.effectiveSites(subscription) : [];
+    if (!subscription.active) {
+      return {
+        id: subscription.id,
+        cursor: subscription.cursor,
+        activeLease: subscription.activeLease,
+        sites: {},
+        aggregations: 0,
+        total: 0,
+      };
+    }
+    const sites = this.effectiveSites(subscription);
     const counts = {};
     for (const site of sites) {
       let cursor = subscription.cursor;
       let total = 0;
       while (true) {
         const page = this.inbox.releasedAfter(cursor, [site], MAX_RECORDS_PER_LEASE);
-        total += page.length;
+        total += page.filter((publication) => publication.kind === 'record').length;
         if (page.length === 0) {
           break;
         }
@@ -265,11 +375,22 @@ export class Subscriptions {
       }
       counts[site] = total;
     }
+    let aggregations = 0;
+    let cursor = subscription.cursor;
+    while (true) {
+      const page = this.inbox.releasedAfter(cursor, sites, MAX_RECORDS_PER_LEASE);
+      aggregations += page.filter((publication) => publication.kind === 'manifest').length;
+      if (page.length === 0) {
+        break;
+      }
+      cursor = page.at(-1).releaseIndex;
+    }
     return {
       id: subscription.id,
       cursor: subscription.cursor,
       activeLease: subscription.activeLease,
       sites: counts,
+      aggregations,
       total: Object.values(counts).reduce((sum, value) => sum + value, 0),
     };
   }

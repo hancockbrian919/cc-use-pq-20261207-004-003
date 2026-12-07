@@ -4,7 +4,7 @@ import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { Store } from '../src/storage/store.js';
 import { digest } from '../src/protocol/canonical.js';
-import { environment, addSite, addDevice, envelope, subscribe, lease, ack, NOW } from './support.js';
+import { environment, addSite, addDevice, envelope, subscribe, lease, ack, addGateway, manifest, aggregated, NOW } from './support.js';
 
 test('read-only operations require no snapshot and create no audit events', (t) => {
   const { ledger, path } = environment(t);
@@ -116,6 +116,42 @@ test('audit history binds committed operations with sequential digests', (t) => 
   wrapper.checksum = digest(wrapper.state);
   writeFileSync(path, JSON.stringify(wrapper));
   assert.throws(() => ledger.audit(), { code: 'INTEGRITY_FAILURE' });
+});
+
+test('inconsistent aggregation links are detected when loading persisted state', (t) => {
+  const { ledger, path, reopen } = environment(t);
+  addSite(ledger, 'east');
+  const a = addDevice(ledger, 'east', 'a');
+  const b = addDevice(ledger, 'east', 'b');
+  const gateway = addGateway(ledger, 'east', 'agg', ['a', 'b']);
+  const first = envelope(a, 1);
+  const second = envelope(b, 1);
+  const signer = manifest(gateway, [first, second].map((value) => ({
+    device: value.body.device, sequence: value.body.sequence, envelope: value,
+  })));
+  ledger.ingestManifest(signer);
+  ledger.ingestAggregated(aggregated(first, gateway));
+  ledger.ingestAggregated(aggregated(second, gateway));
+  const original = JSON.parse(readFileSync(path, 'utf8'));
+
+  const tamperedPromise = structuredClone(original);
+  const manifestId = digest(signer.body);
+  tamperedPromise.state.manifests[manifestId].entries[0].digest = digest({ forged: true });
+  tamperedPromise.checksum = digest(tamperedPromise.state);
+  writeFileSync(path, JSON.stringify(tamperedPromise));
+  assert.throws(() => ledger.manifests(), { code: 'INTEGRITY_FAILURE' });
+
+  const tamperedOriginal = structuredClone(original);
+  tamperedOriginal.state.streams.a.records['1'].digest = digest({ forged: true });
+  tamperedOriginal.checksum = digest(tamperedOriginal.state);
+  writeFileSync(path, JSON.stringify(tamperedOriginal));
+  assert.throws(() => ledger.record('a', 1), { code: 'INTEGRITY_FAILURE' });
+
+  const tamperedStatus = structuredClone(original);
+  tamperedStatus.state.manifests[manifestId].status = 'incomplete';
+  tamperedStatus.checksum = digest(tamperedStatus.state);
+  writeFileSync(path, JSON.stringify(tamperedStatus));
+  assert.throws(() => reopen().status(), { code: 'INTEGRITY_FAILURE' });
 });
 
 test('cli accepts local JSON through stdin and reports observable business outcomes', (t) => {

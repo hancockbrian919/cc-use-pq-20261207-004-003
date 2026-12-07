@@ -56,24 +56,34 @@ export function validateBody(body) {
   return body;
 }
 
-export function validateEnvelope(envelope) {
-  fields(envelope, ['body', 'signature'], [], 'envelope');
-  validateBody(envelope.body);
+export function validateSignature(signature) {
   requireCondition(
-    typeof envelope.signature === 'string' && /^[a-zA-Z0-9+/]{86}==$/u.test(envelope.signature),
+    typeof signature === 'string' && /^[a-zA-Z0-9+/]{86}==$/u.test(signature),
     'INVALID_INPUT',
     'signature must contain 64 bytes in standard base64',
   );
-  const signature = Buffer.from(envelope.signature, 'base64');
-  requireCondition(signature.length === 64 && signature.toString('base64') === envelope.signature,
+  const buffer = Buffer.from(signature, 'base64');
+  requireCondition(buffer.length === 64 && buffer.toString('base64') === signature,
     'INVALID_INPUT', 'signature encoding is noncanonical');
+  return buffer;
+}
+
+export function verifySignature(body, signature, publicKey) {
+  const buffer = validateSignature(signature);
+  return verify(null, jsonBytes(body), parsePublicKey(publicKey), buffer);
+}
+
+export function validateEnvelope(envelope) {
+  fields(envelope, ['body', 'signature'], [], 'envelope');
+  validateBody(envelope.body);
+  validateSignature(envelope.signature);
   requireCondition(Buffer.byteLength(canonical(envelope)) <= MAX_ENVELOPE_BYTES, 'INVALID_INPUT', 'envelope exceeds size limit');
   return envelope;
 }
 
 export function verifyEnvelope(envelope, publicKey) {
   validateEnvelope(envelope);
-  return verify(null, jsonBytes(envelope.body), parsePublicKey(publicKey), Buffer.from(envelope.signature, 'base64'));
+  return verifySignature(envelope.body, envelope.signature, publicKey);
 }
 
 export function envelopeDigest(envelope) {
